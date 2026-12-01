@@ -134,7 +134,15 @@ pub async fn cmd_util_snapshot(
             .get_table(ConfigNamePathBuf::root())?;
         let view_id = fingerprint(&(
             toml_edit::DocumentMut::from(settings).to_string(),
-            command.cwd().as_os_str().as_encoded_bytes().to_vec(),
+            (
+                command.cwd().as_os_str().as_encoded_bytes().to_vec(),
+                workspace_command
+                    .env()
+                    .workspace_root()
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .to_vec(),
+            ),
             workspace_command.workspace_name().as_str().to_owned(),
             (
                 workspace_command.env().project().map(|p| p.name.clone()),
@@ -157,19 +165,19 @@ pub async fn cmd_util_snapshot(
             status_token,
             status: None,
         };
-        if let Some(previous) = &args.status {
-            if previous != &result.status_token {
-                let mut bytes = vec![];
-                write_status(
-                    ui,
-                    &workspace_command,
-                    stats,
-                    &[],
-                    ui.new_formatter(&mut bytes).as_mut(),
-                )
-                .await?;
-                result.status = Some(String::from_utf8_lossy(&bytes).into_owned());
-            }
+        if let Some(previous) = &args.status
+            && previous != &result.status_token
+        {
+            let mut bytes = vec![];
+            write_status(
+                ui,
+                &workspace_command,
+                stats,
+                &[],
+                ui.new_formatter(&mut bytes).as_mut(),
+            )
+            .await?;
+            result.status = Some(String::from_utf8_lossy(&bytes).into_owned());
         }
         serde_json::to_writer(ui.stdout(), &result).map_err(user_error)?;
         writeln!(ui.stdout())?;

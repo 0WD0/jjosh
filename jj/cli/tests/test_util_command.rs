@@ -343,7 +343,11 @@ fn test_util_snapshot_nothing_changed() {
 
 #[test]
 fn test_util_snapshot_json_status_token() {
-    let test_env = TestEnvironment::default();
+    let mut test_env = TestEnvironment::default();
+    // The harness normally changes these config inputs with every invocation.
+    test_env.add_env_var("JJ_RANDOMNESS_SEED", "42");
+    test_env.add_env_var("JJ_TIMESTAMP", "2001-02-03T00:00:00Z");
+    test_env.add_env_var("JJ_OP_TIMESTAMP", "2001-02-03T00:00:00Z");
     test_env.run_jj_in(".", ["git", "init", "repo"]).success();
     let repo = test_env.work_dir("repo");
     repo.run_jj(["config", "set", "--repo", "snapshot.auto-track", "none()"])
