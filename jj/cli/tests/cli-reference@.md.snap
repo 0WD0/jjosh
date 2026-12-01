@@ -4164,7 +4164,7 @@ echo "Fetched and rebased!"
 ###### **Options:**
 
 * `--json` — Print the operation ID, view fingerprint and untracked paths as JSON
-* `--status <PREVIOUS_TOKEN>` — Include native status text unless the previous status token matches
+* `--status <PREVIOUS_TOKEN>` — Include native status text; `--status=<PREVIOUS_TOKEN>` omits it on a match
 
 
 

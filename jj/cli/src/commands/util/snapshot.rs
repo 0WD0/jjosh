@@ -18,7 +18,6 @@ use jj_lib::config::ConfigNamePathBuf;
 use jj_lib::content_hash::{ContentHash, blake2b_hash};
 use jj_lib::hex_util;
 use jj_lib::object_id::ObjectId as _;
-use jj_lib::repo::Repo as _;
 use serde::Serialize;
 
 use crate::cli_util::CommandHelper;
@@ -91,7 +90,7 @@ pub struct UtilSnapshotArgs {
     #[arg(long)]
     json: bool,
 
-    /// Include native status text unless the previous status token matches
+    /// Include native status text; `--status=<PREVIOUS_TOKEN>` omits it on a match
     #[arg(
         long,
         requires = "json",
