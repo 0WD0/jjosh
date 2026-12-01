@@ -4165,6 +4165,7 @@ echo "Fetched and rebased!"
 
 * `--json` — Print the operation ID, view fingerprint and untracked paths as JSON
 * `--status <PREVIOUS_TOKEN>` — Include native status text; `--status=<PREVIOUS_TOKEN>` omits it on a match
+* `--for-revision <ID>` — For a full commit or change ID outside the working copy's descendants, return the recorded operation without scanning the filesystem
 
 
 

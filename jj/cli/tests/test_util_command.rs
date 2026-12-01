@@ -342,6 +342,44 @@ fn test_util_snapshot_nothing_changed() {
 }
 
 #[test]
+fn test_util_snapshot_for_historical_and_working_copy_ids() {
+    let test_env = TestEnvironment::default();
+    test_env.run_jj_in(".", ["git", "init", "repo"]).success();
+    let repo = test_env.work_dir("repo");
+    repo.write_file("file", "base");
+    repo.run_jj(["commit", "-m", "base"]).success();
+    repo.run_jj(["describe", "-m", "child"]).success();
+    let id = |rev: &str, template: &str| {
+        repo.run_jj(["log", "--no-graph", "-r", rev, "-T", template])
+            .success()
+            .stdout
+            .raw()
+            .to_owned()
+    };
+    let snapshot = |id: &str| {
+        let out = repo
+            .run_jj(["util", "snapshot", "--json", "--for-revision", id])
+            .success();
+        let json: serde_json::Value = serde_json::from_str(out.stdout.raw()).unwrap();
+        json["operation_id"].as_str().unwrap().to_owned()
+    };
+    let base_commit = id("@-", "commit_id");
+    let base_change = id("@-", "change_id");
+    let child_change = id("@", "change_id");
+
+    let before = repo.current_operation_id();
+    repo.write_file("file", "edited child");
+    assert_eq!(snapshot(&base_commit), before);
+    assert_eq!(snapshot(&base_change), before);
+    assert_ne!(snapshot(&child_change), before);
+
+    repo.run_jj(["edit", &base_change]).success();
+    let before = repo.current_operation_id();
+    repo.write_file("file", "edited parent");
+    assert_ne!(snapshot(&child_change), before);
+}
+
+#[test]
 fn test_util_snapshot_json_status_token() {
     let mut test_env = TestEnvironment::default();
     // The harness normally changes these config inputs with every invocation.

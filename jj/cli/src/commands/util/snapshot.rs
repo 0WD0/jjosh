@@ -14,15 +14,22 @@
 
 use std::io::Write as _;
 
+use futures::StreamExt as _;
+use futures::TryStreamExt as _;
 use jj_lib::config::ConfigNamePathBuf;
-use jj_lib::content_hash::{ContentHash, blake2b_hash};
+use jj_lib::content_hash::ContentHash;
+use jj_lib::content_hash::blake2b_hash;
 use jj_lib::hex_util;
 use jj_lib::object_id::ObjectId as _;
+use jj_lib::repo::Repo as _;
 use serde::Serialize;
 
 use crate::cli_util::CommandHelper;
+use crate::cli_util::RevisionArg;
+use crate::cli_util::WorkspaceCommandHelper;
 use crate::cli_util::print_snapshot_stats;
-use crate::command_error::{CommandError, user_error};
+use crate::command_error::CommandError;
+use crate::command_error::user_error;
 use crate::commands::status::write_status;
 use crate::ui::Ui;
 
@@ -98,6 +105,11 @@ pub struct UtilSnapshotArgs {
         value_name = "PREVIOUS_TOKEN"
     )]
     status: Option<Option<String>>,
+
+    /// For a full commit or change ID outside the working copy's descendants,
+    /// return the recorded operation without scanning the filesystem
+    #[arg(long, requires = "json", conflicts_with = "status", value_name = "ID")]
+    for_revision: Option<RevisionArg>,
 }
 
 #[derive(Serialize)]
@@ -115,13 +127,43 @@ fn fingerprint(value: &impl ContentHash) -> String {
     hex_util::encode_hex(blake2b_hash(value).as_ref())
 }
 
+async fn revision_needs_snapshot(
+    ui: &Ui,
+    recorded: &WorkspaceCommandHelper,
+    revision: &RevisionArg,
+) -> Result<bool, CommandError> {
+    // Resolve at this operation. A change ID can diverge or identify the
+    // working copy itself. Snapshotting can also rebase its descendants.
+    if let Some(wc_id) = recorded.get_wc_commit_id()
+        && let Ok(expression) = recorded.parse_revset(ui, revision)
+        && let Ok(revs) = expression.evaluate().await
+    {
+        // Both IDs come from the index; no commit objects or trees are needed.
+        let ids: Vec<_> = revs.commit_change_ids().take(2).try_collect().await?;
+        if let [(commit, change)] = ids.as_slice()
+            && (commit.hex() == revision.as_ref() || change.reverse_hex() == revision.as_ref())
+        {
+            return Ok(recorded.repo().index().is_ancestor(wc_id, commit).await?);
+        }
+    }
+    Ok(true)
+}
+
 pub async fn cmd_util_snapshot(
     ui: &mut Ui,
     command: &CommandHelper,
     args: &UtilSnapshotArgs,
 ) -> Result<(), CommandError> {
-    let (workspace_command, stats, was_snapshot_taken) =
-        command.workspace_helper_with_stats(ui).await?;
+    let (workspace_command, stats, was_snapshot_taken) = if let Some(revision) = &args.for_revision
+    {
+        command
+            .workspace_helper_with_stats_if(ui, async |recorded| {
+                revision_needs_snapshot(ui, recorded, revision).await
+            })
+            .await?
+    } else {
+        command.workspace_helper_with_stats(ui).await?
+    };
     print_snapshot_stats(ui, &stats, workspace_command.env().path_converter())?;
     if args.json {
         let operation_id = workspace_command.repo().op_id().hex();

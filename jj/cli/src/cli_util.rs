@@ -507,6 +507,17 @@ impl CommandHelper {
         &self,
         ui: &Ui,
     ) -> Result<(WorkspaceCommandHelper, SnapshotStats, bool), CommandError> {
+        self.workspace_helper_with_stats_if(ui, async |_| Ok(true))
+            .await
+    }
+
+    /// As `workspace_helper_with_stats`, checking the recorded repository before
+    /// scanning. Both the check and any scan start from the same repository.
+    pub(crate) async fn workspace_helper_with_stats_if(
+        &self,
+        ui: &Ui,
+        needs_snapshot: impl AsyncFnOnce(&WorkspaceCommandHelper) -> Result<bool, CommandError>,
+    ) -> Result<(WorkspaceCommandHelper, SnapshotStats, bool), CommandError> {
         let workspace = self.load_workspace()?;
         let env = self.workspace_environment(ui, &workspace)?;
         // Acquire the lock to ensure that the loaded repo points to the head
@@ -521,6 +532,9 @@ impl CommandHelper {
         let Some(git_import_export_lock) = git_import_export_lock else {
             return Ok((workspace_command, SnapshotStats::default(), false));
         };
+        if !needs_snapshot(&workspace_command).await? {
+            return Ok((workspace_command, SnapshotStats::default(), false));
+        }
 
         let old_repo = workspace_command.repo().clone();
         let snapshot_config = workspace_command.load_snapshot_config(ui)?;
