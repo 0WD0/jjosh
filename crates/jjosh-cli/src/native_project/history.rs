@@ -5,18 +5,18 @@
 //! A project name or another remote's publication state is not correspondence evidence.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use anyhow::Result;
 use futures::TryStreamExt as _;
 use jj_lib::backend::{CommitId, TreeId};
 use jj_lib::commit::Commit;
 use jj_lib::fileset::{FilePattern, FilesetExpression};
-use jj_lib::index::Index;
 use jj_lib::merge::Merge;
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::repo::Repo;
 use jj_lib::repo_path::RepoPath;
-use jj_lib::revset::{RevsetExpression, RevsetFilterPredicate};
+use jj_lib::revset::{ResolvedRevsetExpression, RevsetExpression, RevsetFilterPredicate};
 
 pub(super) struct Node<T> {
     pub id: CommitId,
@@ -39,13 +39,15 @@ struct Projected {
 }
 
 enum Visit {
-    Read(CommitId),
+    Read(CommitId, bool),
     Write(Commit, Vec<CommitId>),
 }
 
 /// Precomputed subtree reachability scope used to bypass large non-project side branches.
 struct PruneScope<'a> {
-    index: &'a dyn Index,
+    repo: &'a dyn Repo,
+    mount: &'a RepoPath,
+    project_history: Arc<ResolvedRevsetExpression>,
     boundaries: Vec<CommitId>,
     touched_descendants: HashSet<CommitId>,
     shortcuts: HashMap<CommitId, Vec<CommitId>>,
@@ -54,7 +56,7 @@ struct PruneScope<'a> {
 impl<'a> PruneScope<'a> {
     async fn new(
         repo: &'a dyn Repo,
-        mount: &RepoPath,
+        mount: &'a RepoPath,
         heads: &[CommitId],
         known: &super::Anchors<'_>,
         allow_boundary: &impl Fn(&CommitId) -> bool,
@@ -79,20 +81,35 @@ impl<'a> PruneScope<'a> {
         let mut stop_boundaries = Vec::new();
         let mut boundary_set = HashSet::new();
         for id in known.canonical_boundary_tips() {
-            if id == root || !boundary_set.insert(id.clone()) || !index.has_id(id).await? {
+            if id == root || !index.has_id(id).await? {
                 continue;
             }
+            boundary_set.insert(id.clone());
             if allow_boundary(id) {
                 stop_boundaries.push(id.clone());
             }
             boundaries.push(id.clone());
         }
+        let direct_anchors = RevsetExpression::commits(boundaries.clone());
         if boundaries.len() > 1 {
             boundaries = index.heads(&mut boundaries.iter()).await?;
         }
         if stop_boundaries.len() > 1 {
             stop_boundaries = index.heads(&mut stop_boundaries.iter()).await?;
         }
+        // Even a currently empty mount can carry a published empty commit, or an
+        // imported ancestor whose correspondence has not been expanded yet.
+        let imported_heads = known
+            .pending
+            .iter()
+            .chain(&known.pending_grafts)
+            .map(|(_, id)| id)
+            .filter(|id| boundary_set.contains(*id))
+            .cloned()
+            .collect();
+        let possible_anchors = direct_anchors
+            .union(&RevsetExpression::commits(imported_heads).ancestors())
+            .minus(&RevsetExpression::root());
         let heads_expr = RevsetExpression::commits(top_heads.clone());
         let scope_expr = if stop_boundaries.is_empty() {
             heads_expr.ancestors()
@@ -177,25 +194,47 @@ impl<'a> PruneScope<'a> {
             }
         }
         Ok(Some(Self {
-            index,
+            repo,
+            mount,
+            project_history: files_expr.union(&possible_anchors),
             boundaries,
             touched_descendants,
             shortcuts,
         }))
     }
 
-    async fn effective_parents(&self, commit: &Commit, root: &CommitId) -> Result<Vec<CommitId>> {
+    async fn effective_parents(
+        &self,
+        commit: &Commit,
+        root: &CommitId,
+        merge_parent: bool,
+    ) -> Result<Vec<CommitId>> {
         let id = commit.id();
         if let Some(parents) = self.shortcuts.get(id) {
             return Ok(parents.clone());
         }
-        if self.touched_descendants.contains(id) || !self.index.has_id(id).await? {
+        let index = self.repo.index();
+        if self.touched_descendants.contains(id) || !index.has_id(id).await? {
             return Ok(commit.parent_ids().to_vec());
+        }
+        // A fallback walk can encounter merge parents outside the initial exits.
+        // Prove an empty side has neither mount changes nor usable correspondence
+        // before collapsing it. A deletion alone would not justify this shortcut.
+        if merge_parent
+            && !super::commit_has_project_tree(commit, self.mount).await?
+            && RevsetExpression::commits(vec![id.clone()])
+                .ancestors()
+                .intersection(&self.project_history)
+                .evaluate(self.repo)?
+                .is_empty()
+                .await?
+        {
+            return Ok(vec![root.clone()]);
         }
         let common = if self.boundaries.is_empty() {
             Vec::new()
         } else {
-            self.index
+            index
                 .common_ancestors(&[id.clone()], &self.boundaries)
                 .await?
         };
@@ -236,10 +275,15 @@ pub(super) async fn project<T>(
             tree: Merge::resolved(repo.store().empty_tree_id().clone()),
         },
     )]);
-    let mut pending: Vec<_> = heads.iter().rev().cloned().map(Visit::Read).collect();
+    let mut pending: Vec<_> = heads
+        .iter()
+        .rev()
+        .cloned()
+        .map(|id| Visit::Read(id, false))
+        .collect();
     while let Some(visit) = pending.pop() {
         match visit {
-            Visit::Read(id) => {
+            Visit::Read(id, merge_parent) => {
                 if mapped.contains_key(&id) {
                     continue;
                 }
@@ -264,11 +308,12 @@ pub(super) async fn project<T>(
                     continue;
                 }
                 let parents = match &prune {
-                    Some(prune) => prune.effective_parents(&commit, root).await?,
+                    Some(prune) => prune.effective_parents(&commit, root, merge_parent).await?,
                     None => commit.parent_ids().to_vec(),
                 };
                 pending.push(Visit::Write(commit, parents.clone()));
-                pending.extend(parents.into_iter().map(Visit::Read));
+                let merge = parents.len() > 1;
+                pending.extend(parents.into_iter().map(|id| Visit::Read(id, merge)));
             }
             Visit::Write(commit, effective_parents) => {
                 let tree = super::project_tree(&commit, mount).await?;
