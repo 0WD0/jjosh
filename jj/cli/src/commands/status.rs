@@ -32,6 +32,7 @@ use jj_lib::working_copy::UntrackedReason;
 use tracing::instrument;
 
 use crate::cli_util::CommandHelper;
+use crate::cli_util::WorkspaceCommandHelper;
 use crate::cli_util::print_conflicted_paths;
 use crate::cli_util::print_snapshot_stats;
 use crate::cli_util::print_unmatched_explicit_paths;
@@ -39,6 +40,7 @@ use crate::command_error::CommandError;
 use crate::diff_util::DiffFormat;
 use crate::diff_util::get_copy_record_targets;
 use crate::diff_util::get_copy_records;
+use crate::formatter::Formatter;
 use crate::formatter::FormatterExt as _;
 use crate::ui::Ui;
 
@@ -77,17 +79,31 @@ pub(crate) async fn cmd_status(
         &snapshot_stats,
         workspace_command.env().path_converter(),
     )?;
+    ui.request_pager();
+    write_status(
+        ui,
+        &workspace_command,
+        snapshot_stats,
+        &args.paths,
+        ui.stdout_formatter().as_mut(),
+    )
+    .await
+}
+
+pub(super) async fn write_status(
+    ui: &Ui,
+    workspace_command: &WorkspaceCommandHelper,
+    snapshot_stats: SnapshotStats,
+    paths: &[String],
+    formatter: &mut dyn Formatter,
+) -> Result<(), CommandError> {
     let repo = workspace_command.repo();
     let maybe_wc_commit = workspace_command.get_wc_commit().await?;
-    let fileset_expression = workspace_command.parse_file_patterns(ui, &args.paths)?;
+    let fileset_expression = workspace_command.parse_file_patterns(ui, paths)?;
     let matcher = fileset_expression.to_matcher();
-    ui.request_pager();
-    let mut formatter = ui.stdout_formatter();
-    let formatter = formatter.as_mut();
-
     if let Some(wc_commit) = &maybe_wc_commit {
         let status = collect_working_copy_status(repo.as_ref(), wc_commit, snapshot_stats).await?;
-        print_unmatched_explicit_paths(ui, &workspace_command, &fileset_expression, [&status.tree])
+        print_unmatched_explicit_paths(ui, workspace_command, &fileset_expression, [&status.tree])
             .await?;
 
         let has_tracked_changes = if workspace_command.env().project().is_some() {

@@ -340,3 +340,40 @@ fn test_util_snapshot_nothing_changed() {
     [EOF]
     ");
 }
+
+#[test]
+fn test_util_snapshot_json_status_token() {
+    let test_env = TestEnvironment::default();
+    test_env.run_jj_in(".", ["git", "init", "repo"]).success();
+    let repo = test_env.work_dir("repo");
+    repo.run_jj(["config", "set", "--repo", "snapshot.auto-track", "none()"])
+        .success();
+    let snapshot = |status: &str| -> serde_json::Value {
+        let output = repo
+            .run_jj(["util", "snapshot", "--json", status])
+            .success();
+        serde_json::from_str(output.stdout.raw()).unwrap()
+    };
+    let clean = snapshot("--status");
+    assert_eq!(
+        clean["status"],
+        repo.run_jj(["status"]).success().stdout.raw()
+    );
+    let known = format!("--status={}", clean["status_token"].as_str().unwrap());
+    assert!(snapshot(&known).get("status").is_none());
+    repo.write_file("local file", "untracked");
+    let changed = snapshot(&known);
+    assert_eq!(changed["operation_id"], clean["operation_id"]);
+    assert_eq!(
+        changed["untracked_paths"],
+        serde_json::json!(["local file"])
+    );
+    assert_eq!(
+        changed["status"],
+        repo.run_jj(["status"]).success().stdout.raw()
+    );
+    assert_ne!(changed["status_token"], clean["status_token"]);
+    repo.run_jj(["config", "set", "--repo", "diff.git.context", "7"])
+        .success();
+    assert_ne!(snapshot(&known)["view_id"], changed["view_id"]);
+}

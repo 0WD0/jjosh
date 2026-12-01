@@ -12,9 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::io::Write as _;
+
+use jj_lib::config::ConfigNamePathBuf;
+use jj_lib::content_hash::{ContentHash, blake2b_hash};
+use jj_lib::hex_util;
+use jj_lib::object_id::ObjectId as _;
+use jj_lib::repo::Repo as _;
+use serde::Serialize;
+
 use crate::cli_util::CommandHelper;
 use crate::cli_util::print_snapshot_stats;
-use crate::command_error::CommandError;
+use crate::command_error::{CommandError, user_error};
+use crate::commands::status::write_status;
 use crate::ui::Ui;
 
 /// Snapshot the working copy if needed
@@ -24,9 +34,8 @@ use crate::ui::Ui;
 /// snapshots the working copy, there is very little reason to run this command
 /// as a human; it is mostly meant for scripts.
 ///
-/// If you want to see the ID of the current operation after this command, run
-/// `jj operation log --limit 1`. However, since that command also snapshots the
-/// working copy, there would be no need to run `jj util snapshot` first.
+/// Use `--json` to read the resulting operation ID and untracked paths from
+/// the same scan. Repository paths are relative to the workspace root.
 ///
 /// ### Example of programmatic snapshotting
 ///
@@ -75,21 +84,96 @@ use crate::ui::Ui;
 /// echo "Fetched and rebased!"
 /// ```
 ///
-/// Note that `jj util snapshot` does not output an operation ID, so it is not
-/// suitable for checks such as these.
 #[derive(clap::Args, Clone, Debug)]
 #[command(verbatim_doc_comment)]
-pub struct UtilSnapshotArgs {}
+pub struct UtilSnapshotArgs {
+    /// Print the operation ID, view fingerprint and untracked paths as JSON
+    #[arg(long)]
+    json: bool,
+
+    /// Include native status text unless the previous status token matches
+    #[arg(
+        long,
+        requires = "json",
+        require_equals = true,
+        value_name = "PREVIOUS_TOKEN"
+    )]
+    status: Option<Option<String>>,
+}
+
+#[derive(Serialize)]
+struct Snapshot {
+    operation_id: String,
+    view_id: String,
+    untracked_paths: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+}
+
+fn fingerprint(value: &impl ContentHash) -> String {
+    hex_util::encode_hex(blake2b_hash(value).as_ref())
+}
 
 pub async fn cmd_util_snapshot(
     ui: &mut Ui,
     command: &CommandHelper,
-    _args: &UtilSnapshotArgs,
+    args: &UtilSnapshotArgs,
 ) -> Result<(), CommandError> {
     let (workspace_command, stats, was_snapshot_taken) =
         command.workspace_helper_with_stats(ui).await?;
     print_snapshot_stats(ui, &stats, workspace_command.env().path_converter())?;
-    if was_snapshot_taken {
+    if args.json {
+        let operation_id = workspace_command.repo().op_id().hex();
+        // Scope cached views to this workspace, project and effective settings.
+        // Expose only a digest of config, which can include private values.
+        let settings = workspace_command
+            .settings()
+            .config()
+            .get_table(ConfigNamePathBuf::root())?;
+        let view_id = fingerprint(&(
+            toml_edit::DocumentMut::from(settings).to_string(),
+            command.cwd().as_os_str().as_encoded_bytes().to_vec(),
+            workspace_command.workspace_name().as_str().to_owned(),
+            (
+                workspace_command.env().project().map(|p| p.name.clone()),
+                ui.color(),
+                ui.term_width() as u64,
+            ),
+        ));
+        let paths: Vec<_> = stats
+            .untracked_paths
+            .keys()
+            .map(|p| p.as_internal_file_string().to_owned())
+            .collect();
+        let identity = (operation_id, view_id, paths);
+        let status_token = args.status.as_ref().map(|_| fingerprint(&identity));
+        let (operation_id, view_id, untracked_paths) = identity;
+        let mut result = Snapshot {
+            operation_id,
+            view_id,
+            untracked_paths,
+            status_token,
+            status: None,
+        };
+        if let Some(previous) = &args.status {
+            if previous != &result.status_token {
+                let mut bytes = vec![];
+                write_status(
+                    ui,
+                    &workspace_command,
+                    stats,
+                    &[],
+                    ui.new_formatter(&mut bytes).as_mut(),
+                )
+                .await?;
+                result.status = Some(String::from_utf8_lossy(&bytes).into_owned());
+            }
+        }
+        serde_json::to_writer(ui.stdout(), &result).map_err(user_error)?;
+        writeln!(ui.stdout())?;
+    } else if was_snapshot_taken {
         writeln!(ui.status(), "Snapshot complete.")?;
     } else {
         writeln!(ui.status(), "No snapshot needed.")?;
