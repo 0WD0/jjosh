@@ -168,6 +168,70 @@ fn create_client(root: &Path, colocated: bool) -> PathBuf {
 }
 
 #[test]
+fn root_fetch_negotiates_shared_history_across_remotes() {
+    for with_project in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (fork, origin, shared_tip) = create_remote(root, "upstream");
+        let client = create_client(root, true);
+        let origin_url = format!("file://{}", origin.display());
+        jjosh(&client, &["git", "remote", "add", "origin", &origin_url]);
+        jjosh(
+            &client,
+            &["git", "fetch", "--remote", "origin", "--branch", "main"],
+        );
+        assert_eq!(commit_id(&client, "main@origin"), shared_tip);
+
+        if with_project {
+            jjosh(&client, &["project", "add", "p", "--path", "p"]);
+        }
+        // A commit kept alive only by jj has no public branch or tag.
+        let private_tip = git(&client, &["commit-tree", "HEAD^{tree}", "-m", "private"])
+            .trim()
+            .to_owned();
+        let keep_ref = format!("refs/jj/keep/{private_tip}");
+        git(&client, &["update-ref", &keep_ref, &private_tip]);
+
+        git(
+            &fork,
+            &["commit", "--allow-empty", "-m", "fork-only commit"],
+        );
+        let fork_tip = git(&fork, &["rev-parse", "HEAD"]).trim().to_owned();
+        let fork_url = format!("file://{}", fork.display());
+        jjosh(&client, &["git", "remote", "add", "fork", &fork_url]);
+        let trace = root.join("fork-upload-pack.trace");
+        let program = Path::new(env!("CARGO_BIN_EXE_jjosh"));
+        let args = ["git", "fetch", "--remote", "fork", "--branch", "main"];
+        let output = Command::new(program)
+            .args(args)
+            .current_dir(&client)
+            .env("GIT_TRACE_PACKET", &trace)
+            .output()
+            .unwrap();
+        assert_success(&output, program, &args);
+
+        let trace = fs::read_to_string(trace).unwrap();
+        assert!(trace.contains(&format!("want {fork_tip}")), "{trace}");
+        if with_project {
+            assert!(
+                !trace.contains("have "),
+                "a repository with a project must keep negotiation scoped to this endpoint: {trace}"
+            );
+        } else {
+            assert!(
+                trace.contains(&format!("have {shared_tip}")),
+                "first fetch from the fork must offer the tip fetched from origin: {trace}"
+            );
+            assert!(
+                !trace.contains(&format!("have {private_tip}")),
+                "internal keep refs must not seed negotiation: {trace}"
+            );
+        }
+        assert_eq!(commit_id(&client, "main@fork"), fork_tip);
+    }
+}
+
+#[test]
 fn project_fetch_negotiates_only_retained_endpoint_history() {
     // Filtered sources use an alternate ODB backed by the monorepo; neither that
     // alternate's refs nor the whole-project destination's refs should seed haves.

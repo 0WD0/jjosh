@@ -24,8 +24,7 @@ pub(crate) struct Outcome {
 /// Neither connection has destination refspecs or automatic tag mappings. The
 /// second connection, when needed, requests literal object IDs, never names that
 /// may have moved since discovery. A server refusing those IDs fails the operation.
-/// Only the caller's retained raw commit tips seed negotiation, not unrelated
-/// canonical histories or internal GC retention refs in the monorepo.
+/// The caller supplies negotiation tips from histories in the wire representation.
 pub(crate) fn fetch(
     remote: gix::Remote<'_>,
     select: impl Fn(&Ref) -> bool,

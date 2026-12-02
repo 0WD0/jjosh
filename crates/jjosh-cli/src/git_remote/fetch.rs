@@ -118,6 +118,30 @@ fn negotiation_tip(
     })
 }
 
+/// Bookmark and tag targets in the JJ view are already peeled to commits. Using
+/// them avoids walking Git's internal retention refs and alternate repositories.
+fn add_named_commit_tips(view: &View, tips: &mut Vec<gix::ObjectId>) -> Result<(), CommandError> {
+    let remote_targets = view
+        .remote_views
+        .values()
+        .flat_map(|remote| remote.bookmarks.values().chain(remote.tags.values()))
+        .map(|reference| &reference.target);
+    for target in view
+        .local_bookmarks
+        .values()
+        .chain(view.local_tags.values())
+        .chain(remote_targets)
+    {
+        for commit in target.present_adds() {
+            let id = gix::ObjectId::try_from(commit.as_bytes()).map_err(user_error)?;
+            if !id.is_null() {
+                tips.push(id);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn refs_prefixed(
     git: &gix::Repository,
     prefix: &str,
@@ -559,10 +583,9 @@ pub(super) async fn run(
         // project. Without these, the first fetch after a remote moves (or
         // after an import from a local clone) offers nothing and receives the
         // whole history again.
+        let view = repo.view().store_view();
         if let Some(project) = &session.project {
-            for evidence in repo
-                .view()
-                .store_view()
+            for evidence in view
                 .project_observations
                 .values()
                 .flat_map(|values| values.iter().flatten())
@@ -577,6 +600,14 @@ pub(super) async fn run(
                     negotiation_tips.extend(negotiation_tip(raw_git, id)?);
                 }
             }
+        } else if session.binding.is_none()
+            && view.project_state.is_empty()
+            && view.project_observations.is_empty()
+            && view.observed_remote_names.is_empty()
+        {
+            // Only an ordinary repository shares the wire representation of all
+            // its named commits. Converted mirrors may outlive their bindings.
+            add_named_commit_tips(view, &mut negotiation_tips)?;
         }
         negotiation_tips.sort_unstable();
         negotiation_tips.dedup();
